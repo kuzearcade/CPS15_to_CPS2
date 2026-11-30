@@ -31,6 +31,11 @@ data_shadows:
 layer_shadow: 0xff8028
 # asm/cb_dino.s provides ovl_next_regs (next-frame scroll2 base/scroll for overlays)
 next_regs: true
+# summing loops whose end test (cmpa.w #end,An + Bcc.s) needs a 24-bit compare: one
+# jmp to a stub instead of an A-line trap per iteration (Bonky). A ROM check over
+# $30-$41A otherwise stalled the game ~3.3 frames per run (2 runs in the 120k-frame
+# 1P movie; ~0.35 frames with this)
+fast_sum_tests: true
 # a tamper check scans the vblank handler ($542, $66 words) for branch ($6000) and
 # no-op ($4E71) opcode words
 opcode_scans: [{start: 0x000542, words: 0x66, match: [[0x6000, 0xffff], [0x4e71, 0xffff]]}]

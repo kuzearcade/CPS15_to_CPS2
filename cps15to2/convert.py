@@ -149,7 +149,7 @@ def displaced(rom, pc, name, sites=()):
 _CONTROL = re.compile(r"^(jmp|jsr|lea|pea|bra|bsr|b[a-z]{2}|db[a-z]{1,2})(\.|$)")
 
 
-def sum_shadows(prog, rom, patched, sites, shadow_ptr):
+def sum_shadows(prog, rom, patched, sites, shadow_ptr, fast_tests=False):
     """Summing loops over program ROM (anti-tamper checksums, see m68k/sumloops.py)
     whose region holds patched bytes are pointed at unpatched copies.
 
@@ -374,8 +374,17 @@ def sum_shadows(prog, rom, patched, sites, shadow_ptr):
                 ci = patcher.decode(rom, loc)
                 if not ci.mnemonic.startswith("cmpa"):
                     raise ConvertError(f"sum shadow: {loc:06x} {ci.mnemonic} {ci.op_str}: word operand")
-                out.append(patcher.Site(loc, "custom", note=f"cmpa.l  #${mapv(v):06x},{r or ci.op_str.split(',')[-1].strip()}\n"
-                                        f"        move.w  sr,SH_RES\n        rts                             ; {note}"))
+                site = patcher.Site(loc, "custom", note=f"cmpa.l  #${mapv(v):06x},{r or ci.op_str.split(',')[-1].strip()}\n"
+                                    f"        move.w  sr,SH_RES\n        rts                             ; {note}")
+                # compare + short conditional branch (the loop's own test, entered only
+                # from the compare): both become one jmp to a stub doing the 24-bit
+                # compare and the branch, instead of an A-line trap at every iteration
+                nx = loc + ci.size
+                op = int.from_bytes(rom[nx:nx + 2], "big")
+                if fast_tests and ci.size == 4 and op & 0xF000 == 0x6000 and (op >> 8) & 0xF >= 2 and op & 0xFF not in (0, 0xFF) \
+                        and preds.get(nx, []) == [loc]:
+                    site.rw = "cmpjmp"
+                out.append(site)
             elif k == "imm" or (k == "lea" and patcher.decode(rom, loc).op_str.split(",")[0].endswith(".l")):
                 out.append(patcher.Site(loc, "reloc", addr=v, target=mapv(v), note=note))
             else:
@@ -1208,7 +1217,8 @@ def convert(setname, outdir=ROOT / "out", romdir=ROOT / "mame_roms", workdir=ROO
     patcher.apply(trial, copy.deepcopy(sites), cfg, extra, wd, set_hooks=hooks, no_jmp=no_jmp)
     rom0 = bytes(regions["maincpu"])
     patched = [a for a in range(min(len(rom0), patcher.CAVE)) if rom0[a] != trial[a]]
-    sum_sites, sum_sh, shadow_ptr, sum_rep, sum_unres = sum_shadows(prog, rom0, patched, sites, shadow_ptr)
+    sum_sites, sum_sh, shadow_ptr, sum_rep, sum_unres = sum_shadows(prog, rom0, patched, sites, shadow_ptr,
+                                                                  fast_tests=bool(spec.get("fast_sum_tests")))
     sites += sum_sites
     shadows += sum_sh
     if shadow_ptr > Z80TBL:

@@ -307,6 +307,20 @@ def apply(rom, sites, cfg, extra_asm, workdir, set_hooks=(), no_jmp=()):
     stubs, aline_ids = [], {}
     n_al = 0
     for i, s in enumerate(sites):
+        if s.action == "custom" and s.rw == "cmpjmp" and not any(lo <= s.pc < hi for lo, hi in no_jmp):
+            # summing loop end test: cmpa.w #end,An + Bcc.s -> jmp to cmpa.l + the branch
+            ci = decode(rom, s.pc)
+            nx = s.pc + ci.size
+            op = int.from_bytes(rom[nx:nx + 2], "big")
+            cond = ("t", "f", "hi", "ls", "cc", "cs", "ne", "eq", "vc", "vs", "pl", "mi",
+                    "ge", "lt", "gt", "le")[(op >> 8) & 0xF]
+            d = op & 0xFF
+            d = d - 256 if d >= 128 else d
+            s.length, s.form, s.stub_label = ci.size + 2, "jmp", f"stub_{s.pc:06x}"
+            stubs.append(f"; site ${s.pc:06x}: {ci.mnemonic} {ci.op_str} + b{cond}.s   [cmpjmp]\n{s.stub_label}:\n"
+                         f"        {s.note.splitlines()[0]}\n        b{cond}.w .t\n"
+                         f"        jmp     ${nx + 2:06x}\n.t      jmp     ${nx + 2 + d:06x}\n")
+            continue
         if s.action == "custom":
             ci = decode(rom, s.pc)
             s.length, s.form, s.stub_label = ci.size, "aline", f"stub_{s.pc:06x}"
