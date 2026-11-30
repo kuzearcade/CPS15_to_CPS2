@@ -73,7 +73,9 @@ SH_GPVALID      equ     SHIM+$1d9e      ; byte: OVL_GAMEPAL holds the game's col
 SH_PALNEW       equ     SHIM+$1d9f      ; byte: SH_PALSA changed, not on screen yet
 SH_PALSA        equ     SHIM+$1db4      ; l: sprite page shown (SPRBUF0 or SPRBUF1)
 SH_PALT         equ     SHIM+$1db8      ; l: line clock (ee_now) of the last palette base write
-SH_PALBASE      equ     SHIM+$1dc0      ; w: palette base the game wrote last (0: none yet)
+SH_PALBASE      equ     SHIM+$1dbe      ; w: palette base the game wrote last (0: none yet)
+                                        ; (not $1dc0: cb_wof.s ANIM_OBJ is $1dc0-$1dff; Bonky)
+SH_GUPL         equ     OVL_WS+$15c2    ; byte: the game uploaded its palette since the last vblank
 SH_SUSP         equ     SHIM+$1dbc      ; byte: a conversion is parked (hal_vbl), resumed at idle
 SH_SWITCH       equ     SHIM+$1dbd      ; byte: hal_vbl parks the conversion it interrupted
 SH_CONVSP       equ     SHIM+$1e00      ; l: parked conversion: SP at its interrupt frame
@@ -566,6 +568,7 @@ hal_init:
         clr.w   OVL_STALE
         clr.l   SH_PALT
         clr.w   SH_PALBASE
+        sf      SH_GUPL
         clr.w   SH_SUSP                 ; SH_SUSP, SH_SWITCH
         bsr     init_mirrors
         ifd     HAVE_EE8
@@ -678,9 +681,13 @@ hal_vbl:
         beq     .nofl
         st      SH_PALDUE
 .nofl   bsr     vid_apply
+        move.b  SH_GUPL,d1
+        sf      SH_GUPL
         tst.b   d2
         beq     .due
-        bsr     pal_show
+        tst.b   d1                      ; the game uploaded during the last frame: its
+        bne     .due                    ; upload in this vblank carries the page (one
+        bsr     pal_show                ; upload per frame, without a PAL_DMA wait)
 .due    tst.b   SH_SPRPALP              ; the page captured during the last frame is
         beq     .nopal                  ; shown from now on (with this list)
         sf      SH_SPRPALP
@@ -1257,69 +1264,52 @@ row_copy:
 .s5     dbra    d0,.s4
         rts
 
-; CPS-A palette base write (palette upload). The game's tilemap pages go up as
-; written (they belong with the tilemap contents, which are never held back), in
-; the same DMA as the sprite page shown with the current list (SH_PALSA, put into
-; page 0 by pal_show). The game's sprite page is captured into the other buffer and
-; shown from the next vblank, with the list converted meanwhile. One upload per
-; game upload, always with PAL_PAGES (see PAL_PAGES; pal_show for the DMA timing).
+; CPS-A palette base write (palette upload). The game's buffer goes up at once (its
+; tilemap pages belong with the tilemap contents, which are never held back), with
+; the borrowed overlay slots of the shown sprite page (SH_PALSA) put into its page 0
+; for the copy (pal_show). The DMA must start right away: ~12 lines for six pages,
+; and an upload that runs into the picture showed wrong colours over large parts of
+; the screen on a board (91028c9 compared and captured first, ~20 lines). The
+; game's sprite page is then compared and captured into the other buffer, shown
+; from the next vblank with the list converted meanwhile. Only the borrowed slots
+; are swapped: the game's other sprite colours go up as written (a change shows
+; with the list on screen, a frame before the list it was made for). One upload
+; per game upload, always with PAL_PAGES (see PAL_PAGES).
 ; d2.w = value written.
 pal_trigger:
         movem.l d0-d7/a0-a3,-(sp)
         clr.w   OVL_NOUP
+        st      SH_GUPL
+        move.w  d2,SH_PALBASE
         move.w  SH_CPSB+CPSB_PALCTRL_OFF,d7
+        move.w  d7,d4
+        andi.w  #$3e,d4                 ; any page besides the sprites
+        beq     .nt                     ; sprite page only: shown from the next vblank
+        bsr     pal_show                ; the game's upload, first
+.nt     btst    #0,d7
+        beq     .x
         moveq   #0,d0
         move.w  d2,d0
         lsl.l   #8,d0
         andi.l  #$3fc00,d0
         addi.l  #$900000,d0
         movea.l d0,a1                   ; game buffer, page 0 = sprites
-        move.w  d2,SH_PALBASE
-        move.w  d7,d4
-        andi.w  #$3e,d4                 ; any page besides the sprites
-        movea.l a1,a0                   ; d5: the game's sprite colours changed since
-        lea     PALCAP,a2               ; the last capture (most frames they did not)
-        move.w  #$400/4-1,d0
-.cmp    cmpm.l  (a0)+,(a2)+
-        dbne    d0,.cmp
-        sne     d5
-        tst.w   d4
-        beq     .nt
-        ; the sprite page shown with the current list goes up in place of the
-        ; game's page 0, unless it is the same (most frames: the game's buffer
-        ; then goes up as it is): the shown page is the last capture unless
-        ; overlay colours are in it or a capture still waits
-        move.b  d5,d6
-        or.b    SH_PALDUE,d6
-        or.b    SH_SPRPALP,d6
-        tst.l   OVL_DIRTY
-        beq     .cap
-        st      d6
-        bra     .cap
-.nt     moveq   #0,d6
-.cap    btst    #0,d7
-        beq     .ns
-        tst.b   d5
-        beq     .ns                     ; same colours as the shown page
-        movea.l a1,a0
+        movea.l a1,a0                   ; the game's sprite colours changed since the
+        lea     PALCAP,a2               ; last capture? (most frames they did not)
+        moveq   #$400/32-1,d0           ; (unrolled compare: Bonky)
+.cmp    rept    8
+        cmpm.l  (a0)+,(a2)+
+        bne.s   .cap
+        endr
+        dbra    d0,.cmp
+        bra     .x
+.cap    movea.l a1,a0
         lea     PALCAP,a2
-        bsr     pal_page
-        movea.l a1,a0
         move.l  SH_PALSA,d0
         eori.l  #$400,d0
-        movea.l d0,a2
-        bsr     pal_page                ; shown from the next vblank
+        movea.l d0,a3
+        bsr     pal_page2               ; into PALCAP and the page shown from the next vblank
         st      SH_SPRPALP
-.ns     tst.w   d4
-        beq     .x                      ; sprite page only: shown from the next vblank
-        tst.b   d6
-        beq     .plain
-        bsr     pal_show                ; the game's upload with the shown sprite page
-        bra     .x
-.plain  move.w  d2,$80010a              ; the game's buffer as it is (page 0 = shown page)
-        bsr     ee_now
-        move.l  d0,SH_PALT
-        sf      SH_PALNEW
 .x      movem.l (sp)+,d0-d7/a0-a3
         rts
 
@@ -1334,14 +1324,29 @@ pal_page:
         movem.l (sp)+,d4-d7/a1
         rts
 
-; upload the shown sprite page (SH_PALSA), after putting the overlay palettes in
-; when due, in ONE palette DMA with the game's tilemap pages: the shown page goes
-; into page 0 of the game's buffer for the copy and the game's page 0 comes back
-; after it. (A second, sprite-page-only upload after the game's lost or damaged
-; colours on the board and on jtcps2.) The upload waits for the copy of the last
-; one to end (a new base write restarts the DMA).
+; $400 bytes (a0)+ -> (a2)+ and (a3)+, read once (Bonky). Uses d0-d3.
+pal_page2:
+        movem.l d4-d7/a1,-(sp)
+        moveq   #31,d7
+.c      movem.l (a0)+,d0-d6/a1
+        movem.l d0-d6/a1,(a2)
+        movem.l d0-d6/a1,(a3)
+        lea     32(a2),a2
+        lea     32(a3),a3
+        dbra    d7,.c
+        movem.l (sp)+,d4-d7/a1
+        rts
+
+; Upload the game's buffer (SH_PALBASE) with the borrowed slots of the shown sprite
+; page (OVL_DIRTY, after putting the overlay palettes in when due) in ONE palette
+; DMA: those 32-byte slots go into page 0 of the game's buffer for the copy and the
+; game's come back after it (slot swap: Bonky). (A second, sprite-page-only upload
+; after the game's lost or damaged colours on the board and on jtcps2.) The upload
+; waits for the copy of the last one to end (a new base write restarts the DMA).
+; Called from pal_trigger and, when the game did not upload during the last frame,
+; from hal_vbl: never in the picture.
 pal_show:
-        movem.l d0-d3/a0-a3,-(sp)
+        movem.l d0-d7/a0-a3,-(sp)
         sf      SH_PALNEW
         tst.b   SH_PALDUE
         beq     .up
@@ -1356,32 +1361,71 @@ pal_show:
         cmpi.l  #PAL_DMA,d1
         blt     .w1
 .go     move.w  sr,-(sp)
-        ori.w   #$0700,sr               ; the game's page 0 is away until the copy
+        ori.w   #$0700,sr               ; the game's slots are away until the copy
         moveq   #0,d0
         move.w  SH_PALBASE,d0
         lsl.l   #8,d0
         andi.l  #$3fc00,d0
         addi.l  #$900000,d0
         movea.l d0,a1                   ; game buffer, page 0
-        movea.l a1,a0
-        lea     PALSAVE,a2
-        bsr     pal_page
+        move.l  OVL_DIRTY,d3            ; slots holding borrowed colours
+        ifd     PAIRTEST
+        bset    #31,d3                  ; (ovl_paldma's test colours in slot 31)
+        endc
+        move.l  d3,-(sp)
         movea.l SH_PALSA,a0
-        movea.l a1,a2
-        bsr     pal_page
-        move.w  SH_PALBASE,$80010a      ; PAL_PAGES
+        lea     PALSAVE,a2
+        movea.l a1,a3
+        bra     .sn
+.s8     lsr.l   #8,d3                   ; eight slots without a borrowed one
+        lea     256(a0),a0
+        lea     256(a2),a2
+        lea     256(a3),a3
+.sn     tst.l   d3
+        beq     .dma
+        tst.b   d3
+        beq     .s8
+        lsr.l   #1,d3
+        bcc     .sk
+        movem.l (a3),d0-d2/d4-d7        ; game's slot -> PALSAVE, shown slot -> game's
+        movem.l d0-d2/d4-d7,(a2)
+        move.l  28(a3),28(a2)
+        movem.l (a0),d0-d2/d4-d7
+        movem.l d0-d2/d4-d7,(a3)
+        move.l  28(a0),28(a3)
+.sk     lea     32(a0),a0
+        lea     32(a2),a2
+        lea     32(a3),a3
+        bra     .sn
+.dma    move.w  SH_PALBASE,$80010a      ; PAL_PAGES
         bsr     ee_now
         move.l  d0,SH_PALT
+        move.l  (sp)+,d3
+        beq     .rx                     ; nothing swapped: no hold
         move.l  d0,d2
         addq.l  #PAL_HOLD,d2
 .w2     bsr     ee_now
         sub.l   d2,d0                   ; by difference: right across the wrap
         bmi     .w2
-        lea     PALSAVE,a0
-        movea.l a1,a2
-        bsr     pal_page
-        move.w  (sp)+,sr
-.x      movem.l (sp)+,d0-d3/a0-a3
+        lea     PALSAVE,a2
+        bra     .rn
+.r8     lsr.l   #8,d3
+        lea     256(a1),a1
+        lea     256(a2),a2
+.rn     tst.l   d3
+        beq     .rx
+        tst.b   d3
+        beq     .r8
+        lsr.l   #1,d3
+        bcc     .rk
+        movem.l (a2),d0-d2/d4-d7
+        movem.l d0-d2/d4-d7,(a1)
+        move.l  28(a2),28(a1)
+.rk     lea     32(a1),a1
+        lea     32(a2),a2
+        bra     .rn
+.rx     move.w  (sp)+,sr
+.x      movem.l (sp)+,d0-d7/a0-a3
         rts
 
 wr_qram2:

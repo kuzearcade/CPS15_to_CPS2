@@ -1211,8 +1211,10 @@ ovl_putback:
 
 ; A game sprite of the list just converted uses a slot that still holds borrowed
 ; colours (the game did not upload its palette since): put the game's colours of
-; those slots (d0.l) back and upload the sprite page again. Interrupts masked: a
-; game upload must not interleave.
+; those slots (d0.l) back, and have the next vblank upload them (pal_show swaps only
+; OVL_DIRTY slots, so these go up from the game's page 0). The list is flipped in at
+; that vblank: an upload now would run in the picture, which a board shows wrongly.
+; Interrupts masked: a game upload must not interleave.
 ovl_restore:
         movem.l d0-d2/a0-a1,-(sp)
         move.w  sr,-(sp)
@@ -1220,7 +1222,7 @@ ovl_restore:
         bsr     ovl_putback
         not.l   d0
         and.l   d0,OVL_DIRTY
-        bsr     pal_show
+        st      SH_PALNEW
         move.w  (sp)+,sr
         movem.l (sp)+,d0-d2/a0-a1
         rts
