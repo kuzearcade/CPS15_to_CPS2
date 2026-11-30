@@ -612,17 +612,15 @@ hal_aline:
         movea.l 2(sp),a0                ; site PC
         move.w  (a0),d0
         andi.w  #$0ffc,d0
-        movea.l #aline_table,a0
-        movea.l (a0,d0.w),a0            ; stub address (0 = not ours)
-        cmpa.w  #0,a0
+        lea     aline_table,a0
+        move.l  (a0,d0.w),d0            ; stub address (0 = not ours)
         beq     .orig
-        move.l  a0,SH_STUB
         move.w  (sp),SH_ENTRY_SR
         move.l  sp,SH_SSP
         lea     HAL_STACK,sp
-        CHECKINIT
+        CHECKINIT                       ; (hal_init keeps d0)
         pea     .back(pc)
-        move.l  SH_STUB,-(sp)
+        move.l  d0,-(sp)
         move.l  SH_D0,d0
         movea.l SH_A0,a0
         rts                             ; enter stub (returns to .back)
@@ -761,6 +759,7 @@ hal_vbl:
         move.w  SH_IDLESR,(sp)
         jmp     ORIG_VBL
 
+
 ; CPS1-format input words from the CPS2 ports into the mirrors (d0-d2/a1)
 refresh_inputs:
         bsr     rd_p12
@@ -815,6 +814,10 @@ hal_xlate:
         move.l  SH_XA,d0
         andi.l  #$ffffff,d0
         clr.w   SH_XIO
+        ifd     HAVE_EE8
+        cmpi.l  #$f1c006,d0             ; the x8 EEPROM port first: games clock it
+        beq     .io                     ; bit by bit through pointers
+        endc
         cmpi.l  #$800000,d0
         blo     .mem
         cmpi.l  #$800200,d0
@@ -867,6 +870,10 @@ hal_rd:
 ; a1 = aligned CPS1 address -> d0.w (may use d1/d2)
 hal_rdw:
         move.l  a1,d1
+        ifd     HAVE_EE8
+        cmpi.l  #$f1c006,d1             ; (most frequent while a game clocks the EEPROM)
+        beq     rd_ee8
+        endc
         cmpi.l  #$800008,d1
         blo     rd_p12
         cmpi.l  #$800018,d1
@@ -1041,6 +1048,10 @@ hal_wr:
 ; a1 = aligned address, d2.w = data, d3.w = lane mask
 hal_wrw:
         move.l  a1,d1
+        ifd     HAVE_EE8
+        cmpi.l  #$f1c006,d1             ; (most frequent while a game clocks the EEPROM)
+        beq     wr_ee8
+        endc
         cmpi.l  #$800030,d1
         beq     wr_coin1
         cmpi.l  #$800100,d1
@@ -1667,13 +1678,14 @@ hs_prep_done:
         ; find the end marker (attr & $ff00 == $ff00), at most 256 entries
         lea     6(a0),a2
         moveq   #63,d6
-.find   cmpi.b  #$ff,(a2)
+        moveq   #-1,d5                  ; ($ff in the low byte)
+.find   cmp.b   (a2),d5
         beq     .found
-        cmpi.b  #$ff,8(a2)
+        cmp.b   8(a2),d5
         beq     .f1
-        cmpi.b  #$ff,16(a2)
+        cmp.b   16(a2),d5
         beq     .f2
-        cmpi.b  #$ff,24(a2)
+        cmp.b   24(a2),d5
         beq     .f3
         lea     32(a2),a2
         dbra    d6,.find
@@ -1694,8 +1706,12 @@ hs_prep_done:
         bmi     .done
         tst.w   OVL_ON
         beq     .loop
-        move.w  OVL_CSH,d5              ; coverage: cell size shift, bit table, marks,
-        lea     ovl_bits,a0             ; offsets (ovl_prepare)
+        move.w  OVL_CSH,d5              ; coverage: cell size shift, singles' table,
+        lea     ovl_sgl4,a0             ; marks, offsets (ovl_prepare)
+        cmpi.w  #4,d5
+        beq     .t4
+        lea     ovl_sgl5,a0
+.t4
         lea     OVL_MARK,a4
         movea.w OVL_XOFF,a5
         lea     49(a5),a5               ; (x - 49 in the loop)
@@ -1754,35 +1770,81 @@ hs_prep_done:
         move.w  d3,(a1)+
         ; coverage: the cells under the sprite's corners, one cell down and right
         ; (x 49-447, y 1-239: no clipping; ovl_dilate drops what is off screen);
-        ; d0 = x - 49
+        ; d0 = x - 49. Columns' bits and rows' offsets from the table (ovl_sgl4/5)
         add.w   a5,d0
-        move.w  d0,d2
-        addi.w  #15,d2
-        lsr.w   d5,d0
-        lsr.w   d5,d2
-        add.w   d0,d0
-        add.w   d0,d0
-        add.w   d2,d2
-        add.w   d2,d2
+        lsl.w   #3,d0
         move.l  (a0,d0.w),d3            ; columns
-        or.l    (a0,d2.w),d3
         add.w   a6,d1
-        move.w  d1,d2
-        addi.w  #15,d2
-        lsr.w   d5,d1
-        lsr.w   d5,d2
-        add.w   d1,d1
-        add.w   d1,d1
-        add.w   d2,d2
-        add.w   d2,d2
-        or.l    d3,(a4,d1.w)            ; rows
-        or.l    d3,(a4,d2.w)
+        lsl.w   #3,d1
+        move.l  4(a0,d1.w),d1           ; rows (two offsets)
+        or.l    d3,(a4,d1.w)
+        swap    d1
+        or.l    d3,(a4,d1.w)
 .nextc  dbra    d7,.loopc
         bra     .done
 .blockc andi.w  #$1ff,d0
         andi.w  #$1ff,d1
-        bsr     ovl_cover
-        bsr     spr_blockfast
+        bsr     spr_blockfast           ; the entries first (d0-d3 kept), then the
+        ; coverage of a block that does not wrap past 511 (the usual case), as
+        ; ovl_cover marks it: clip to 64..447 x 16..239, cells c0..c1 x r0..r1
+        move.w  d3,d4
+        lsr.w   #4,d4
+        andi.w  #$f0,d4
+        add.w   d0,d4
+        addi.w  #15,d4                  ; x1
+        cmpi.w  #511,d4
+        bgt     .bslow
+        move.w  d3,d2
+        lsr.w   #8,d2
+        andi.w  #$f0,d2
+        add.w   d1,d2
+        addi.w  #15,d2                  ; y1
+        cmpi.w  #511,d2
+        bgt     .bslow
+        cmpi.w  #64,d0
+        bge     .ba
+        moveq   #64,d0
+.ba     cmpi.w  #447,d4
+        ble     .bb
+        move.w  #447,d4
+.bb     cmp.w   d0,d4
+        blt     .nextc
+        cmpi.w  #16,d1
+        bge     .bc
+        moveq   #16,d1
+.bc     cmpi.w  #239,d2
+        ble     .bd
+        move.w  #239,d2
+.bd     cmp.w   d1,d2
+        blt     .nextc
+        move.w  OVL_CXO,d3
+        add.w   d3,d0
+        lsr.w   d5,d0                   ; c0
+        add.w   d3,d4
+        lsr.w   d5,d4                   ; c1
+        move.w  OVL_CYO,d3
+        add.w   d3,d1
+        lsr.w   d5,d1                   ; r0
+        add.w   d3,d2
+        lsr.w   d5,d2                   ; r1
+        sub.w   d1,d2                   ; rows - 1
+        move.l  a2,d3
+        lea     ovl_bits,a2
+        add.w   d4,d4
+        add.w   d4,d4
+        move.l  4(a2,d4.w),d4
+        add.w   d0,d0
+        add.w   d0,d0
+        sub.l   (a2,d0.w),d4            ; bits c0..c1
+        lea     OVL_ROWS,a2
+        add.w   d1,d1
+        add.w   d1,d1
+        adda.w  d1,a2
+.br     or.l    d4,(a2)+
+        dbra    d2,.br
+        movea.l d3,a2
+        bra     .nextc
+.bslow  bsr     ovl_cover               ; pieces wrapped past 511 (d0-d3 kept)
         bra     .nextc
 .done   lea     CPS2_OBJRAM+1023*8,a3   ; last usable slot (one kept for terminator)
         tst.w   OVL_ON
@@ -1861,7 +1923,7 @@ spr_flip:
 spr_blockfast:
         move.w  d3,d4
         andi.w  #$0060,d4
-        bne     spr_block
+        bne     .fl
         move.l  d1,-(sp)
         move.w  d3,d4                   ; highest tile = (code | $f) + (ny-1)*16
         lsr.w   #8,d4
@@ -1882,21 +1944,55 @@ spr_blockfast:
         cmpi.w  #561,d4
         bhs     spr_block
 .em     bra     spr_emit1
+        ; flipped: one block too when no column wraps within 16 (CPS1 wraps the
+        ; column of flipped blocks, MAME's CPS2 does not: spr_block splits those)
+.fl     move.w  d3,d4
+        lsr.w   #8,d4
+        andi.w  #$000f,d4               ; nx-1
+        move.l  d1,-(sp)
+        move.w  d2,d1
+        andi.w  #$000f,d1
+        add.w   d4,d1
+        cmpi.w  #$000f,d1
+        bhi     .flb
+        add.w   d2,d4                   ; last tile = code + nx-1 + (ny-1)*16
+        bcs     .flb
+        move.w  d3,d1
+        lsr.w   #8,d1
+        andi.w  #$00f0,d1
+        add.w   d1,d4
+        bcs     .flb
+        move.l  (sp)+,d1
+        cmpi.w  #SPR_CODE_LIMIT,d4
+        bhs     spr_block
+        cmpi.w  #448,d0
+        bhs     spr_emit1
+        move.w  d3,d4
+        lsr.w   #4,d4
+        andi.w  #$00f0,d4               ; (nx-1)*16
+        add.w   d0,d4
+        cmpi.w  #561,d4
+        bhs     spr_block
+        bra     spr_emit1
+.flb    move.l  (sp)+,d1
+        bra     spr_block
 
 ; emit one sprite entry: d0 = x (0-511), d1 = y (0-511), d2 = code, d3 = attr
-; (a1 = output, a3 = limit). Clobbers d4.
-spr_emit1:
-        cmpa.l  a3,a1
+; (a1 = output, a3 = limit). Clobbers d4 only.
+spr_emit1:                              ; (d0-d3 kept: hal_sprites marks the
+        cmpa.l  a3,a1                   ; coverage after emitting a block)
         bhi     .ovf
-        cmpi.w  #448,d0
+        move.w  d0,d4
+        cmpi.w  #448,d4
         blo     .x1
-        addi.w  #512,d0
-.x1     cmpi.w  #240,d1
+        addi.w  #512,d4
+.x1     ori.w   #SPR_PRI,d4
+        move.w  d4,(a1)+
+        move.w  d1,d4
+        cmpi.w  #240,d4
         blo     .y1
-        addi.w  #512,d1
-.y1     ori.w   #SPR_PRI,d0
-        move.w  d0,(a1)+
-        move.w  d1,(a1)+
+        addi.w  #512,d4
+.y1     move.w  d4,(a1)+
         move.w  d2,(a1)+
         move.w  d3,d4
         andi.w  #$ff7f,d4

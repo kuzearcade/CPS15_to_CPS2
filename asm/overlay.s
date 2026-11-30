@@ -83,6 +83,19 @@ OVL_CHK         equ     $903810         ; records of the list converted last, 12
                                         ; used, w entry position in the bank | entries - 1,
                                         ; w x, w y
 OVL_CHKEND      equ     $904000         ; (the games use gfx RAM from $904000 on)
+OVL_GRPT        equ     $902a00         ; words at +0/+$80/+$100/+$180: mask of tile group
+                                        ; 0-3, indexed by attr & $180 (ovl_emit; free gfx
+                                        ; RAM after ROWBUF's $200 bytes, hal.s)
+OVL_COLOFS      equ     $902b90         ; 32 words: ((TX0 + c) & 63) << 6, column c's tile offset
+                                        ; in a scroll2 tilemap row (ovl_emit)
+OVL_EX          equ     OVL_WS+$15ce    ; word: 64 - OVL_PHX + SPR_PRI (ovl_emit: x of cell 0)
+OVL_EY          equ     OVL_WS+$15d0    ; word: 16 - OVL_PHY (y of cell row 0)
+OVL_FG          equ     OVL_WS+$15d2    ; word: ovl_emit: group 0 unmasked, groups 1-3 masked
+OVL_BASEP       equ     OVL_WS+$15d4    ; long: ovl_emit: scroll2 tilemap base (a2 holds OVL_CHKN)
+OVL_CXO         equ     OVL_WS+$15c6    ; word: OVL_PHX - 64 (screen x -> cell grid, hal_sprites)
+OVL_CYO         equ     OVL_WS+$15c8    ; word: OVL_PHY - 16
+OVL_SCANHIT     equ     OVL_WS+$15ca    ; long: the masked tile ovl_scan2 found last (checked
+                                        ; before use: any value is safe)
 OVL_LC2         equ     OVL_WS+$1600    ; 32 x (key, result): ovl_lookup results (scroll2)
 OVL_LC3         equ     OVL_WS+$1700    ; 32 x (key, result): ovl_lookup3 results (scroll3)
                                         ; (key = code << 16 | mask, never 0: mask is not)
@@ -251,9 +264,10 @@ ovl_prepare:
         move.w  OVL_RSX,d0
         add.w   d0,OVL_S2X
         lea     OVL_ROWS,a0             ; clear the coverage bitmap
-        moveq   #15,d0
-.c      clr.l   (a0)+
-        dbra    d0,.c
+        moveq   #0,d0
+        rept    16
+        move.l  d0,(a0)+
+        endr
         move.w  #4,OVL_CSH
         move.w  #2,OVL_LAYER
         move.w  #$800,OVL_PALPG
@@ -277,6 +291,12 @@ ovl_prepare:
         lsl.w   d1,d2                   ; cell size
         move.w  OVL_PHX,d0
         subi.w  #64,d0
+        move.w  d0,OVL_CXO
+        move.w  OVL_PHY,d0
+        subi.w  #16,d0
+        move.w  d0,OVL_CYO
+        move.w  OVL_PHX,d0
+        subi.w  #64,d0
         add.w   d2,d0
         move.w  d0,OVL_XOFF
         move.w  OVL_PHY,d0
@@ -298,9 +318,10 @@ ovl_prepare:
         lsr.w   d1,d0
         move.w  d0,OVL_NROWS
         lea     OVL_MARK,a0
-        moveq   #17,d0
-.cm     clr.l   (a0)+
-        dbra    d0,.cm
+        moveq   #0,d0
+        rept    18
+        move.l  d0,(a0)+
+        endr
         cmpi.w  #3,OVL_LAYER
         beq     .sc3
         bsr     ovl_scan2
@@ -337,9 +358,10 @@ ovl_prepare:
         move.w  d2,OVL_S2Y
         movem.l (sp)+,d1-d2
         lea     OVL_ROWS,a0
-        moveq   #15,d0
-.c3     clr.l   (a0)+
-        dbra    d0,.c3
+        moveq   #0,d0
+        rept    16
+        move.l  d0,(a0)+
+        endr
         move.w  #5,OVL_CSH
         move.w  #3,OVL_LAYER
         move.w  #$c00,OVL_PALPG
@@ -443,7 +465,7 @@ ovl_markrect:
 ; yes (or not known: the fast test needs masks set for groups 1-3 only), 0 no.
 ; tilemap1_scan is column-major in 16-row blocks: each column is one or two runs.
 ovl_scan2:
-        movem.l d1-d6/a0-a2,-(sp)
+        movem.l d1-d7/a0-a2,-(sp)
         moveq   #1,d0
         tst.w   OVL_MASKS               ; group test = attr bits 7-8 non-zero
         bne     .x
@@ -459,48 +481,102 @@ ovl_scan2:
         andi.l  #$3c000,d0
         addi.l  #$900000,d0
         movea.l d0,a2
-        move.w  OVL_NCOLS,d5
-        move.w  OVL_TX0,d4
-.c      move.w  d4,d1                   ; (tx & 63) << 4, 4 bytes per tile
+        ; the masked tile found last time, if it is still visible and masked: the
+        ; answer is yes without a scan (scenes keep their masked tiles on screen)
+        move.l  OVL_SCANHIT,d0
+        sub.l   a2,d0
+        cmpi.l  #$4000,d0
+        bhs     .scan                   ; another tilemap (or none yet)
+        andi.w  #$3ffc,d0
+        move.w  2(a2,d0.w),d1
+        andi.w  #$180,d1
+        beq     .scan                   ; no longer a masked tile
+        move.w  d0,d1                   ; tile index i = d0 >> 2: tx = (i >> 4) & 63,
+        lsr.w   #6,d1                   ; ty = (i & $0f) | ((i >> 6) & $30)
+        sub.w   OVL_TX0,d1
         andi.w  #63,d1
-        lsl.w   #6,d1
+        cmp.w   OVL_NCOLS,d1
+        bhi     .scan                   ; column not visible
+        move.w  d0,d1
+        lsr.w   #2,d1
+        andi.w  #$0f,d1
+        move.w  d0,d2
+        lsr.w   #8,d2
+        andi.w  #$30,d2
+        or.w    d2,d1
+        sub.w   OVL_TY0,d1
+        andi.w  #63,d1
+        cmp.w   OVL_NROWS,d1
+        bhi     .scan                   ; row not visible
+        moveq   #1,d0
+        bra     .x
+.scan   ; the visible rows form the same one or two runs (16-row blocks) in every
+        ; column: their offsets and lengths once, then per column only its offset
         move.w  OVL_TY0,d2
         andi.w  #63,d2
-        move.w  OVL_NROWS,d3
-        addq.w  #1,d3                   ; rows left
-.seg    move.w  d2,d0                   ; ((ty & $0f) + ((ty & $30) << 6)) << 2
+        move.w  d2,d0                   ; run 1: ((ty & $0f) + ((ty & $30) << 6)) << 2
         andi.w  #$30,d0
         lsl.w   #6,d0
         move.w  d2,d6
         andi.w  #$0f,d6
         or.w    d6,d0
         lsl.w   #2,d0
-        add.w   d1,d0
-        lea     (a2,d0.w),a1
-        moveq   #16,d0                  ; run: to the end of the 16-row block
-        sub.w   d6,d0
-        move.w  d0,d6
-        cmp.w   d3,d6
-        bls     .k
-        move.w  d3,d6
-.k      sub.w   d6,d3
-        subq.w  #1,d6
-.r      move.l  (a1)+,d0                ; code, attr
-        andi.w  #$180,d0
+        movea.w d0,a1                   ; (offset of run 1, kept in a1 between columns)
+        moveq   #16,d4
+        sub.w   d6,d4                   ; to the end of the block
+        move.w  OVL_NROWS,d3
+        addq.w  #1,d3                   ; rows
+        cmp.w   d3,d4
+        bls     .k1
+        move.w  d3,d4
+.k1     sub.w   d4,d3                   ; d3 = rows of run 2 (0: none)
+        neg.w   d4
+        add.w   d4,d4                   ; d4 = -2 * rows of run 1
+        ori.w   #$0f,d2                 ; run 2 starts the next block, row 0
+        addq.w  #1,d2
+        andi.w  #$30,d2
+        lsl.w   #8,d2                   ; d2 = offset of run 2
+        neg.w   d3
+        add.w   d3,d3                   ; d3 = -2 * rows of run 2
+        move.w  OVL_NCOLS,d5
+        move.w  OVL_TX0,d1
+        lsl.w   #6,d1                   ; d1 = (tx & 63) << 6 (masked below)
+        move.l  a1,d7                   ; offset of run 1
+.c      andi.w  #$0fc0,d1
+        lea     (a2,d1.w),a1
+        adda.w  d7,a1
+        movea.l a1,a0                   ; run start
+        moveq   #0,d0                   ; the run's attributes OR'ed (code: high word)
+        jmp     .re1(pc,d4.w)
+        rept    16
+        or.l    (a1)+,d0
+        endr
+.re1    andi.w  #$180,d0
         bne     .yes
-        dbra    d6,.r
         tst.w   d3
         beq     .nc
-        ori.w   #$0f,d2                 ; next block
-        addq.w  #1,d2
-        andi.w  #63,d2
-        bra     .seg
-.nc     addq.w  #1,d4
+        lea     (a2,d1.w),a1
+        adda.w  d2,a1
+        movea.l a1,a0
+        moveq   #0,d0
+        jmp     .re2(pc,d3.w)
+        rept    16
+        or.l    (a1)+,d0
+        endr
+.re2    andi.w  #$180,d0
+        bne     .yes
+.nc     addi.w  #64,d1
         dbra    d5,.c
         moveq   #0,d0
         bra     .x
-.yes    moveq   #1,d0
-.x      movem.l (sp)+,d1-d6/a0-a2
+.yes    move.w  2(a0),d0                ; the run's first masked tile, for next time
+        addq.l  #4,a0
+        andi.w  #$180,d0
+        beq     .yes
+        subq.l  #4,a0
+        move.l  a0,OVL_SCANHIT
+        moveq   #1,d0
+.x      movem.l (sp)+,d1-d7/a0-a2
         rts
 
 ; Any tile of a group with a priority mask in the visible scroll3 cells? d0.w = 1
@@ -562,6 +638,24 @@ ovl_dilate:
         movem.l (sp)+,d0-d3/a0-a1
         rts
 
+; Single 16x16 sprites' coverage (hal_sprites), by v = position + grid offset
+; (x: v = x - 64 + phx + cell size; y: v = y - 16 + phy + cell size, as there):
+; 8 bytes per v, 0..511 (v stays below 450): the columns' bits (1 << (v >> s)) |
+; (1 << ((v + 15) >> s)), then the rows' byte offsets ((v >> s) * 4, ((v + 15) >> s) * 4)
+; in OVL_MARK. s = 4 (16-pixel cells, scroll2) and 5 (32-pixel cells, scroll3).
+        macro   SGLTAB
+.v      set     0
+        rept    512
+        dc.l    (1<<((.v>>\1)&31))|(1<<(((.v+15)>>\1)&31))
+        dc.w    ((.v>>\1)*4)&$ffff,(((.v+15)>>\1)*4)&$ffff
+.v      set     .v+1
+        endr
+        endm
+ovl_sgl4:
+        SGLTAB  4
+ovl_sgl5:
+        SGLTAB  5
+
 ; 1 << n, n = 0..31
 ovl_bits:
 .n      set     0
@@ -595,6 +689,67 @@ ovl_cliprect:
 ; (x, y) by nx*16 x ny*16 pixels; parts past 511 wrap to 0 (CPS1 coordinates are
 ; 9 bits), so up to four pieces are marked. Preserves registers.
 ovl_cover:
+        ; one piece (no wrap past 511, the usual case): clip and mark here
+        movem.l d0-d5/a0,-(sp)
+        move.w  d3,d4
+        lsr.w   #4,d4
+        andi.w  #$f0,d4
+        add.w   d0,d4
+        addi.w  #15,d4                  ; x1
+        cmpi.w  #511,d4
+        bgt     .slow
+        move.w  d3,d5
+        lsr.w   #8,d5
+        andi.w  #$f0,d5
+        add.w   d1,d5
+        addi.w  #15,d5                  ; y1
+        cmpi.w  #511,d5
+        bgt     .slow
+        cmpi.w  #64,d0                  ; clip to 64..447 x 16..239 (ovl_cliprect)
+        bge     .ca
+        moveq   #64,d0
+.ca     cmpi.w  #447,d4
+        ble     .cb
+        move.w  #447,d4
+.cb     cmp.w   d0,d4
+        blt     .cx
+        cmpi.w  #16,d1
+        bge     .cc
+        moveq   #16,d1
+.cc     cmpi.w  #239,d5
+        ble     .cd
+        move.w  #239,d5
+.cd     cmp.w   d1,d5
+        blt     .cx
+        move.w  OVL_CSH,d3              ; mark (ovl_markrect)
+        move.w  OVL_PHX,d2
+        subi.w  #64,d2
+        add.w   d2,d0
+        lsr.w   d3,d0                   ; c0
+        add.w   d2,d4
+        lsr.w   d3,d4                   ; c1
+        move.w  OVL_PHY,d2
+        subi.w  #16,d2
+        add.w   d2,d1
+        lsr.w   d3,d1                   ; r0
+        add.w   d2,d5
+        lsr.w   d3,d5                   ; r1
+        sub.w   d1,d5                   ; rows - 1
+        lea     ovl_bits,a0             ; bits c0..c1
+        add.w   d4,d4
+        add.w   d4,d4
+        move.l  4(a0,d4.w),d2
+        add.w   d0,d0
+        add.w   d0,d0
+        sub.l   (a0,d0.w),d2
+        lea     OVL_ROWS,a0
+        lsl.w   #2,d1
+        adda.w  d1,a0
+.cr     or.l    d2,(a0)+
+        dbra    d5,.cr
+.cx     movem.l (sp)+,d0-d5/a0
+        rts
+.slow   movem.l (sp)+,d0-d5/a0
         movem.l d0-d7/a0,-(sp)
         move.w  d0,d5                   ; x0
         move.w  d3,d6
@@ -666,7 +821,39 @@ ovl_emit:
         lsl.l   #8,d0
         andi.l  #$3c000,d0
         addi.l  #$900000,d0
-        movea.l d0,a2
+        move.l  d0,OVL_BASEP
+        movea.l OVL_CHKN,a2             ; next record for ovl_recheck (kept in a2)
+        lea     OVL_GRPT,a5             ; group masks by attr & $180 (no shift per cell)
+        move.w  OVL_MASKS,(a5)
+        move.w  OVL_MASKS+2,$80(a5)
+        move.w  OVL_MASKS+4,$100(a5)
+        move.w  OVL_MASKS+6,$180(a5)
+        lea     OVL_COLOFS,a6           ; column c -> its tile offset in a row
+        move.w  OVL_TX0,d0              ; (visible columns 0..OVL_NCOLS: the
+        lsl.w   #6,d0                   ; coverage has no others)
+        move.w  OVL_NCOLS,d1
+.co     andi.w  #$0fc0,d0
+        move.w  d0,(a6)+
+        addi.w  #64,d0
+        dbra    d1,.co
+        lea     OVL_COLOFS,a6
+        move.w  #64+SPR_PRI,d0          ; x = 64 + 16c - phx (| SPR_PRI: x < $2000)
+        sub.w   OVL_PHX,d0
+        move.w  d0,OVL_EX
+        moveq   #16,d0                  ; y = 16 + 16r - phy
+        sub.w   OVL_PHY,d0
+        move.w  d0,OVL_EY
+        clr.w   OVL_FG                  ; the usual masks: a tile has a masked group
+        tst.w   OVL_MASKS               ; when attr & $180 is not 0 (one test per cell)
+        bne     .fg
+        tst.w   OVL_MASKS+2
+        beq     .fg
+        tst.w   OVL_MASKS+4
+        beq     .fg
+        tst.w   OVL_MASKS+6
+        beq     .fg
+        st      OVL_FG
+.fg
         moveq   #0,d7                   ; screen cell row r
 .row    move.w  d7,d0
         add.w   d0,d0
@@ -685,70 +872,104 @@ ovl_emit:
         lsl.w   #6,d2
         or.w    d2,d0
         lsl.w   #2,d0
-        lea     (a2,d0.w),a4
-        moveq   #-1,d5                  ; column c: the next set bit
-.col    addq.w  #1,d5
+        movea.l OVL_BASEP,a4
+        adda.w  d0,a4
+        moveq   #-2,d5                  ; 2c, c = column: the next set bit
+        tst.w   OVL_FG
+        bne.s   .colf
+.col    addq.w  #2,d5
         lsr.l   #1,d6
         bcs.s   .hit
         bne.s   .col
         bra     .nrow
-.hit    move.w  OVL_TX0,d0              ; tx = (TX0 + c) & 63
-        add.w   d5,d0
-        andi.w  #63,d0
-        lsl.w   #6,d0
+.colf   addq.w  #2,d5                   ; (same, usual masks)
+        lsr.l   #1,d6
+        bcs.s   .hitf
+        bne.s   .colf
+        bra     .nrow
+.hitf   move.w  (a6,d5.w),d0
+        move.w  2(a4,d0.w),d1
+        andi.w  #$180,d1
+        beq.s   .ncolf
         move.w  2(a4,d0.w),d3           ; attr
-        move.w  0(a4,d0.w),d2           ; code
+        move.w  (a5,d1.w),d1            ; its group's mask (not 0)
+        bra.s   .body
+.ncolf  tst.l   d6
+        bne.s   .colf
+        bra     .nrow
+.hit    move.w  (a6,d5.w),d0            ; tx = (TX0 + c) & 63
+        move.w  2(a4,d0.w),d3           ; attr
         move.w  d3,d1                   ; mask of the tile's group
-        lsr.w   #6,d1
-        andi.w  #6,d1
-        lea     OVL_MASKS,a0
-        move.w  (a0,d1.w),d1
+        andi.w  #$180,d1
+        move.w  (a5,d1.w),d1
         beq     .ncol
+.body   move.w  0(a4,d0.w),d2           ; code
         LOOKUPC OVL_LC2,ovl_lookup      ; -> d0 overlay code, -1 unknown, 0 nothing
         tst.l   d0
         bmi     .miss
         beq     .ncol
         move.w  d0,d4
-        bsr     ovl_palette             ; d3 attr -> d1 slot or -1
-        tst.w   d1
+        moveq   #$1f,d1                 ; ovl_palette, the common case inline: the
+        and.w   d3,d1                   ; palette already has its slot in this map
+        lea     OVL_PALMAP,a0
+        move.b  (a0,d1.w),d1
+        beq.s   .palc
+        subq.w  #1,d1
+        bra.s   .palk
+.palc   bsr     ovl_palette             ; d3 attr -> d1 slot or -1
+.palk   tst.w   d1
         bmi     .nopal
         cmpa.l  a3,a1
         bhi     .full
-        move.l  a1,OVL_CHKA
-        move.w  d5,d0                   ; x = 64 + 16c - phx
-        lsl.w   #4,d0
-        addi.w  #64,d0
-        sub.w   OVL_PHX,d0
-        ori.w   #SPR_PRI,d0
+        move.w  d5,d0                   ; x
+        lsl.w   #3,d0
+        add.w   OVL_EX,d0
         move.w  d0,(a1)+
-        move.w  d0,OVL_CHKX
-        move.w  d7,d0                   ; y = 16 + 16r - phy
+        swap    d0
+        move.w  d7,d0                   ; y
         lsl.w   #4,d0
-        addi.w  #16,d0
-        sub.w   OVL_PHY,d0
+        add.w   OVL_EY,d0
         move.w  d0,(a1)+
+        move.w  d4,(a1)+
         move.w  d1,d2                   ; record: y, borrowed slot
         ror.w   #5,d2
         andi.w  #$3ff,d0
-        or.w    d2,d0
-        move.w  d0,OVL_CHKY
-        move.w  d4,(a1)+
+        or.w    d2,d0                   ; d0 = x << 16 | record y
         andi.w  #$0060,d3               ; tile flips + borrowed palette
         or.w    d1,d3
         move.w  d3,(a1)+
         addq.w  #1,SH_OVL_COUNT
-        OVLREC  6
-.ncol   tst.l   d6
+        ; record the cell for ovl_recheck (as OVLREC: tile index, the tile, entry
+        ; offset | entries - 1 (one here), x, y | slot)
+        cmpa.l  #OVL_CHKEND-12,a2
+        bhi.s   .ncol                   ; table full: the cell stays unchecked
+        move.w  (a6,d5.w),d1
+        move.l  (a4,d1.w),d2            ; the tile as used
+        ext.l   d1
+        add.l   a4,d1
+        subi.l  #$900000,d1
+        lsr.l   #2,d1
+        move.w  d1,(a2)+
+        move.l  d2,(a2)+
+        move.l  a1,d1
+        subi.l  #CPS2_OBJRAM+8,d1
+        move.w  d1,(a2)+
+        move.l  d0,(a2)+
+.ncol   tst.w   OVL_FG
+        bne     .ncolf
+        tst.l   d6
         bne     .col
 .nrow   addq.w  #1,d7
         cmpi.w  #16,d7
         blo     .row
+        move.l  a2,OVL_CHKN
 .rts    rts
 .miss   addq.w  #1,SH_OVL_MISS
         bra     .ncol
 .nopal  addq.w  #1,SH_OVL_NOPAL
         bra     .ncol
 .full   addq.w  #1,SH_SPROVF
+        move.l  a2,OVL_CHKN
         rts
 
 ; scroll3 under the sprites: for every covered 32x32 screen cell whose tile has
@@ -1117,8 +1338,21 @@ ovl_paldma:
         st      SH_GPVALID
 .gv     move.l  OVL_DIRTY,d0
         beq     .cl
-        bsr     ovl_putback
-        clr.l   OVL_DIRTY
+        ; slots ovl_subst rewrites below (OVL_USE_E, when its map is applied) need
+        ; not get the game's colours first (Bonky)
+        move.w  OVL_PG_E,d1
+        beq     .pb                     ; empty map: ovl_subst writes nothing
+        lsr.w   #8,d1
+        lsr.w   #2,d1                   ; page number
+        move.w  SH_CPSB+CPSB_PALCTRL_OFF,d2
+        btst    d1,d2
+        beq     .pb                     ; page not uploaded: ovl_subst writes nothing
+        move.l  OVL_USE_E,d1
+        not.l   d1
+        and.l   d1,d0
+        beq     .pc
+.pb     bsr     ovl_putback
+.pc     clr.l   OVL_DIRTY
 .cl     tst.l   d6
         beq     .done
         moveq   #0,d0                   ; tilemap pages: the game's buffer (uploaded as
@@ -1240,8 +1474,14 @@ ovl_subst:
         btst    d1,d2
         beq     .x
         lea     (a5,d0.w),a4
-        moveq   #31,d6
         moveq   #0,d5                   ; p
+.gl     tst.l   (a0,d5.w)               ; four palettes with no slot: skip them
+        bne     .g4
+        addq.w  #4,d5
+        cmpi.w  #32,d5
+        blo     .gl
+        rts
+.g4     moveq   #3,d6
 .sl     moveq   #0,d1
         move.b  (a0,d5.w),d1
         beq     .ns
@@ -1259,21 +1499,23 @@ ovl_subst:
         move.l  28(a2),28(a1)
 .ns     addq.w  #1,d5
         dbra    d6,.sl
+        cmpi.w  #32,d5
+        blo     .gl
 .x      rts
 
 ; per-slot sprite-use ages (d6 = palettes used by this list's game sprites)
 ovl_age:
         movem.l d0-d1/a0,-(sp)
         lea     OVL_AGE,a0
+        move.l  d6,d1
         moveq   #31,d0
-.a      btst    d0,d6
-        bne     .z
-        move.b  (a0,d0.w),d1
-        addq.b  #1,d1
-        bcs     .n                      ; saturate at 255
-        move.b  d1,(a0,d0.w)
-        bra     .n
-.z      clr.b   (a0,d0.w)
+.a      lsr.l   #1,d1                   ; slot 0 up
+        bcs.s   .z
+        addq.b  #1,(a0)+
+        bcc.s   .n
+        st      -1(a0)                  ; saturate at 255
+        bra.s   .n
+.z      clr.b   (a0)+
 .n      dbra    d0,.a
         movem.l (sp)+,d0-d1/a0
         rts
